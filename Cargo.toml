@@ -1,0 +1,20 @@
+[package]
+name = "hugi"
+version = "0.1.0"
+edition = "2021"
+description = "Hugi – a high-performance Loki-compatible log ingestor (skeleton)"
+license = "MIT"
+
+[dependencies]
+# Async runtime built on io_uring / epoll / kqueue.
+monoio = { version = "0.2", features = ["macros"] }
+hashbrown = "^0.16"
+
+# JSON parsing for Loki Push API payloads (to be used later).
+serde = { version = "1", features = ["derive"] }
+
+serde_json = "1"
+
+# Error handling (we'll wire this in once we start implementing logic).
+thiserror = "1"
+
