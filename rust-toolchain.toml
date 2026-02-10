@@ -1,0 +1,6 @@
+# Pin Rust version so monoio (and its use of async fn in traits, c"", etc.) compiles.
+# Monoio 0.2.x uses features that need at least Rust 1.76; some code paths use
+# unstable APIs, so we use nightly. Override by removing this file or setting
+# RUSTUP_TOOLCHAIN=stable.
+[toolchain]
+channel = "nightly"

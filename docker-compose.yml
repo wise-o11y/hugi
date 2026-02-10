@@ -1,0 +1,14 @@
+# Hugi dev/test environment (Linux container for building and testing from macOS).
+# Uses Ubuntu 24.04 for a recent userspace; on a Linux host the kernel is the host's.
+
+services:
+  hugi:
+    build: .
+    image: hugi-dev:latest
+    working_dir: /app
+    volumes:
+      - .:/app
+    # Default: run tests. Override to run the binary, e.g.:
+    #   docker compose run hugi cargo run
+    #   docker compose run hugi cargo build
+    command: ["cargo", "test"]

@@ -1,0 +1,9 @@
+# Avoid copying build artifacts and VCS into the image.
+target/
+.git/
+.gitignore
+
+# IDE and OS noise (optional; keeps context smaller)
+.DS_Store
+*.swp
+*.swo
