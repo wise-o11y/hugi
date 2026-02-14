@@ -1,0 +1,11 @@
+### GET request with a header
+POST http://localhost:8084/ping
+Accept: application/json
+Content-Type: application/json
+
+> {%
+    client.test("Server responds with Pong!", function () {
+        client.assert(response.status == 200)
+        client.assert(response.body == "Pong!")
+    })
+%}
