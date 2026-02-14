@@ -5,9 +5,45 @@
 
 use crate::ingest::http::handle_connection;
 use monoio::net::TcpListener;
+use tracing::info;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::{fmt, EnvFilter};
 
 mod ingest;
 mod model;
+
+fn init_tracing() {
+    let filter = EnvFilter::from_default_env(); // reads RUST_LOG
+
+    match std::env::var("RUST_LOG_FORMAT").as_deref() {
+        Ok("json") => {
+            tracing_subscriber::registry()
+                .with(filter)
+                .with(fmt::layer().json())
+                .init();
+        }
+        Ok("compact") => {
+            tracing_subscriber::registry()
+                .with(filter)
+                .with(fmt::layer().compact())
+                .init();
+        }
+        Ok("pretty") => {
+            tracing_subscriber::registry()
+                .with(filter)
+                .with(fmt::layer().pretty())
+                .init();
+        }
+        _ => {
+            // by default use json
+            tracing_subscriber::registry()
+                .with(filter)
+                .with(fmt::layer().json())
+                .init();
+        }
+    };
+}
 
 /// Entry point for the Hugi binary.
 ///
@@ -21,8 +57,10 @@ async fn main() {
     // - bind a TCP listener
     // - accept connections
     // - hand off to an HTTP handler in `ingest::http`.
+
+    init_tracing();
     let listener = TcpListener::bind("0.0.0.0:8084").unwrap();
-    println!("Starting server on port 8084...");
+    info!(address = "0.0.0.0:8084", "Starting server on port 8084...");
 
     let ctrl_c = monoio::utils::CtrlC::new().unwrap();
     let mut ctrl_c = std::pin::pin!(ctrl_c);
@@ -39,7 +77,7 @@ async fn main() {
             }
 
             _ = &mut ctrl_c => {
-                println!("Ctrl-C received, stopping server.");
+                info!("Ctrl-C received, stopping server.");
                 break;
             }
         }

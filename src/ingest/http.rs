@@ -21,7 +21,7 @@ use monoio_http::h1::payload::{FixedPayload, Payload};
 /// send full `Response` values with `encoder.send(resp).await`; the encoder
 /// serializes and writes them.
 pub async fn handle_connection(stream: TcpStream) -> Result<(), HttpError> {
-    let mut codec = ServerCodec::new_with_timeout(stream, Duration::from_secs(1));
+    let mut codec = ServerCodec::new(stream);
 
     loop {
         let item = codec.next().await;
