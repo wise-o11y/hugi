@@ -49,6 +49,7 @@ pub(crate) fn handle_request(req: Request) -> Response<Payload> {
     match (req.method(), req.uri().path()) {
         (&Method::GET, "/") => ok(Bytes::from_static(b"Welcome to Hugi!")),
         (&Method::POST, "/ping") => ok(Bytes::from_static(b"Pong!")),
+        (&Method::POST, "/loki/api/v1/push") => ok(Bytes::from_static(b"")),
         _ => not_found(),
     }
 }
@@ -119,6 +120,12 @@ mod tests {
         let req = request(Method::POST, "/");
         let res = handle_request(req);
         assert_eq!(res.status(), http::StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn loki_endpoint_respond_ok() {
+        let req = request(Method::POST, "/loki/api/v1/push");
+        let res = handle_request(req);
     }
 
     // -------------------------------------------------------------------------
