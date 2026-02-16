@@ -14,7 +14,8 @@ mod ingest;
 mod model;
 
 fn init_tracing() {
-    let filter = EnvFilter::from_default_env(); // reads RUST_LOG
+    // If RUST_LOG is not set, default to info for this crate so request/parse logs show.
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
 
     match std::env::var("RUST_LOG_FORMAT").as_deref() {
         Ok("json") => {

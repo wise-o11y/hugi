@@ -9,3 +9,29 @@ Content-Type: application/json
         client.assert(response.body == "Pong!")
     })
 %}
+
+### Loki Push API example
+POST http://localhost:8084/loki/api/v1/push
+Accept: application/json
+Content-Type: application/json
+
+{
+  "streams": [
+    {
+      "stream": {
+        "job": "example",
+        "host": "localhost"
+      },
+      "values": [
+        ["1700000000000000000", "hello from hugi"]
+      ]
+    }
+  ]
+}
+
+> {%
+    client.test("Server responds with 204 for Loki Push", function () {
+        client.assert(response.status == 204)
+    })
+%}
+

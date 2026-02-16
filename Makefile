@@ -35,3 +35,7 @@ shell:
 clean:
 	$(COMPOSE) down --rmi local 2>/dev/null || true
 	@echo "Image hugi-dev:latest removed (if it existed)."
+
+lint:
+	@cargo clippy --all-targets --all-features -- -D warnings
+	@cargo fmt --all

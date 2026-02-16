@@ -4,7 +4,8 @@
 //! - Loki Push API payload structs (for JSON deserialization).
 //! - Internal `LogRecord` representation used by the rest of the system.
 
-use serde::Deserialize;
+use hashbrown::HashMap;
+use serde::{Deserialize, Serialize};
 
 /// Internal representation of a single log entry after parsing.
 ///
@@ -22,15 +23,15 @@ pub struct LogRecord {
 ///
 /// This matches the external JSON shape and is used only at the
 /// ingestion boundary.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PushRequest {
     pub streams: Vec<Stream>,
 }
 
 /// A single Loki stream (labels + values).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Stream {
-    pub stream: std::collections::HashMap<String, String>,
+    pub stream: HashMap<String, String>,
     pub values: Vec<(String, String)>,
 }
 
@@ -50,4 +51,3 @@ impl PushRequest {
         Vec::new()
     }
 }
-

@@ -3,4 +3,3 @@
 //! Phase 1 will focus on HTTP ingestion only, implemented in `http`.
 
 pub mod http;
-
