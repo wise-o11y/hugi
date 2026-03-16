@@ -38,16 +38,168 @@ pub struct Stream {
 impl PushRequest {
     /// Convert the external Loki representation into a flat list of `LogRecord`s.
     ///
-    /// TODO: implement this conversion yourself as an exercise in ownership
-    /// and iteration over nested structures.
+    /// Each `Stream` carries a label set and N `(timestamp, line)` pairs. We
+    /// flatten that into N `LogRecord`s, each with its own copy of the labels.
     pub fn into_log_records(self) -> Vec<LogRecord> {
-        // TODO:
-        // - Iterate over `self.streams`.
-        // - For each `Stream`, clone/convert labels into `Vec<(String, String)>`.
-        // - For each `(ts_str, line)` in `values`, parse `ts_str` into `i64`
-        //   nanoseconds and construct a `LogRecord`.
-        //
-        // For now, return an empty Vec so the type compiles.
-        Vec::new()
+        let mut records = Vec::new();
+
+        // `self` is consumed here, so we can move strings out without cloning.
+        for stream in self.streams {
+            // Convert HashMap<String,String> → Vec<(String,String)>.
+            // `into_iter()` yields owned (k, v) pairs — no allocation needed.
+            let labels: Vec<(String, String)> = stream.stream.into_iter().collect();
+
+            for (ts_str, line) in stream.values {
+                // Loki timestamps are nanosecond Unix epoch as a decimal string.
+                // `.parse()` returns a Result; fall back to 0 on malformed input.
+                let ts_nanos: i64 = ts_str.parse().unwrap_or(0);
+
+                records.push(LogRecord {
+                    ts_nanos,
+                    line,                   // moved out of the tuple — no clone needed
+                    labels: labels.clone(), // each record needs its own copy
+                });
+            }
+        }
+
+        records
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Tests
+// -----------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Convenience: build a Stream with one label pair and any number of values.
+    fn stream(label_k: &str, label_v: &str, values: Vec<(&str, &str)>) -> Stream {
+        let mut map = HashMap::new();
+        map.insert(label_k.to_string(), label_v.to_string());
+        Stream {
+            stream: map,
+            values: values
+                .into_iter()
+                .map(|(ts, line)| (ts.to_string(), line.to_string()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn empty_push_request_yields_no_records() {
+        let req = PushRequest { streams: vec![] };
+        assert!(req.into_log_records().is_empty());
+    }
+
+    #[test]
+    fn stream_with_no_values_yields_no_records() {
+        let req = PushRequest {
+            streams: vec![stream("job", "test", vec![])],
+        };
+        assert!(req.into_log_records().is_empty());
+    }
+
+    #[test]
+    fn single_stream_single_value_parses_correctly() {
+        let req = PushRequest {
+            streams: vec![stream(
+                "job",
+                "test",
+                vec![("1700000000000000000", "hello")],
+            )],
+        };
+        let records = req.into_log_records();
+
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].ts_nanos, 1700000000000000000_i64);
+        assert_eq!(records[0].line, "hello");
+        assert_eq!(
+            records[0].labels,
+            vec![("job".to_string(), "test".to_string())]
+        );
+    }
+
+    #[test]
+    fn single_stream_multiple_values_all_share_same_labels() {
+        let req = PushRequest {
+            streams: vec![stream(
+                "app",
+                "api",
+                vec![
+                    ("1000000000000000000", "line one"),
+                    ("2000000000000000000", "line two"),
+                    ("3000000000000000000", "line three"),
+                ],
+            )],
+        };
+        let records = req.into_log_records();
+
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[0].ts_nanos, 1000000000000000000_i64);
+        assert_eq!(records[1].ts_nanos, 2000000000000000000_i64);
+        assert_eq!(records[2].ts_nanos, 3000000000000000000_i64);
+        assert_eq!(records[0].line, "line one");
+        assert_eq!(records[1].line, "line two");
+        assert_eq!(records[2].line, "line three");
+
+        // Each record carries an independent copy of the same labels.
+        let expected = vec![("app".to_string(), "api".to_string())];
+        assert_eq!(records[0].labels, expected);
+        assert_eq!(records[1].labels, expected);
+        assert_eq!(records[2].labels, expected);
+    }
+
+    #[test]
+    fn multiple_streams_are_flattened_into_one_vec() {
+        let req = PushRequest {
+            streams: vec![
+                stream("job", "frontend", vec![("1000000000000000000", "fe log")]),
+                stream("job", "backend", vec![("2000000000000000000", "be log")]),
+            ],
+        };
+        let records = req.into_log_records();
+
+        assert_eq!(records.len(), 2);
+
+        // Records come out in stream order.
+        assert_eq!(records[0].line, "fe log");
+        assert_eq!(
+            records[0].labels,
+            vec![("job".to_string(), "frontend".to_string())]
+        );
+
+        assert_eq!(records[1].line, "be log");
+        assert_eq!(
+            records[1].labels,
+            vec![("job".to_string(), "backend".to_string())]
+        );
+    }
+
+    #[test]
+    fn malformed_timestamp_falls_back_to_zero() {
+        let req = PushRequest {
+            streams: vec![stream("job", "test", vec![("not-a-number", "some log")])],
+        };
+        let records = req.into_log_records();
+
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].ts_nanos, 0);
+        assert_eq!(records[0].line, "some log");
+    }
+
+    #[test]
+    fn stream_with_no_labels_produces_records_with_empty_label_vec() {
+        let req = PushRequest {
+            streams: vec![Stream {
+                stream: HashMap::new(),
+                values: vec![("1000000000000000000".to_string(), "bare log".to_string())],
+            }],
+        };
+        let records = req.into_log_records();
+
+        assert_eq!(records.len(), 1);
+        assert!(records[0].labels.is_empty());
     }
 }

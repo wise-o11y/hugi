@@ -83,9 +83,9 @@ async fn handle_push_request(req: Request) -> Response<Payload> {
         }
     };
 
-    // for now, just log the parsed request and return 204. Later, we'll convert
-    // the `PushRequest` into `LogRecord`s and send them to the queue.
-    tracing::info!("Received Loki PushRequest: {:?}", push_req);
+    // Convert to flat LogRecords. Later these will be sent to the queue.
+    let records = push_req.into_log_records();
+    tracing::info!(count = records.len(), "Converted push request to LogRecords");
 
     let resp_body = Bytes::new().into();
     let payload = Payload::Fixed(FixedPayload::new(resp_body));
