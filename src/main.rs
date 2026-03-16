@@ -4,6 +4,7 @@
 //! requests and validates JSON.
 
 use crate::ingest::http::handle_connection;
+use crate::ingest::queue;
 use monoio::net::TcpListener;
 use tracing::info;
 use tracing_subscriber::layer::SubscriberExt;
@@ -60,6 +61,14 @@ async fn main() {
     // - hand off to an HTTP handler in `ingest::http`.
 
     init_tracing();
+
+    // Create the bounded ingest queue. The sender goes to every HTTP connection;
+    // the receiver goes to the writer worker.
+    let (sender, receiver) = queue::create(10_000);
+
+    // Spawn the writer worker. It runs until all senders are dropped (shutdown).
+    monoio::spawn(queue::run_writer(receiver, 500));
+
     let listener = TcpListener::bind("0.0.0.0:8084").unwrap();
     info!(address = "0.0.0.0:8084", "Starting server on port 8084...");
 
@@ -70,8 +79,10 @@ async fn main() {
         monoio::select! {
              acc_result = listener.accept() => {
                 let (stream, _) = acc_result.unwrap();
+                // Clone the sender for this connection — O(1) refcount bump.
+                let sender = sender.clone();
                 monoio::spawn(async move {
-                    if let Err(e) = handle_connection(stream).await {
+                    if let Err(e) = handle_connection(stream, sender).await {
                         eprintln!("Error handling connection: {:?}", e);
                     }
                 });

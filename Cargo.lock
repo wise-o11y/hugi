@@ -252,6 +252,7 @@ name = "hugi"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "flume",
  "hashbrown 0.16.1",
  "http",
  "log",

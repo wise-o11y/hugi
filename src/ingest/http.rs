@@ -5,6 +5,7 @@
 //! - Handling of `POST /loki/api/v1/push`.
 //! - JSON parsing of Loki Push API payloads into internal types.
 
+use crate::ingest::queue::{LogSender, QueueError};
 use crate::model;
 use bytes::{Bytes, BytesMut};
 use http;
@@ -17,11 +18,14 @@ use monoio_http::h1::payload::{FixedPayload, Payload};
 
 /// Handle a single TCP connection.
 ///
-/// Uses monoio-http’s **Stream** (decoder) + **Sink** (encoder) pattern: there is no
+/// Uses monoio-http's **Stream** (decoder) + **Sink** (encoder) pattern: there is no
 /// standalone `ResponseEncoder`. You give the write half to `GenericEncoder`, then
 /// send full `Response` values with `encoder.send(resp).await`; the encoder
 /// serializes and writes them.
-pub async fn handle_connection(stream: TcpStream) -> Result<(), HttpError> {
+///
+/// `sender` is a cheap-to-clone handle to the ingest queue. Each request
+/// handler gets its own clone so it can push records independently.
+pub async fn handle_connection(stream: TcpStream, sender: LogSender) -> Result<(), HttpError> {
     let mut codec = ServerCodec::new(stream);
 
     loop {
@@ -41,7 +45,8 @@ pub async fn handle_connection(stream: TcpStream) -> Result<(), HttpError> {
                     Sink::<Response<Payload>>::flush(&mut codec).await.ok();
                     continue;
                 }
-                let resp: Response<Payload> = handle_request(req).await;
+                // Clone the sender for this request — O(1), just bumps a refcount.
+                let resp: Response<Payload> = handle_request(req, sender.clone()).await;
                 codec.send(resp).await?;
                 Sink::<Response<Payload>>::flush(&mut codec).await?;
             }
@@ -51,11 +56,8 @@ pub async fn handle_connection(stream: TcpStream) -> Result<(), HttpError> {
 
 /// Build a response for the given request.
 ///
-/// TODO: check method/path; for `POST /loki/api/v1/push` read body, parse JSON,
-/// convert to `LogRecord`s, then return 204 or 400.
-///
 /// Made `pub(crate)` so tests can call it without going through the network.
-pub(crate) async fn handle_request(req: Request) -> Response<Payload> {
+pub(crate) async fn handle_request(req: Request, sender: LogSender) -> Response<Payload> {
     use http::Method;
 
     match (req.method(), req.uri().path()) {
@@ -63,13 +65,13 @@ pub(crate) async fn handle_request(req: Request) -> Response<Payload> {
         (&Method::POST, "/ping") => ok(Bytes::from_static(b"Pong!")),
         (&Method::POST, "/loki/api/v1/push") => {
             tracing::info!("Matched POST /loki/api/v1/push, handling push request");
-            handle_push_request(req).await
+            handle_push_request(req, sender).await
         }
         _ => not_found(),
     }
 }
 
-async fn handle_push_request(req: Request) -> Response<Payload> {
+async fn handle_push_request(req: Request, sender: LogSender) -> Response<Payload> {
     tracing::info!("handle_push_request: entered");
     let body = req.into_body();
 
@@ -83,9 +85,22 @@ async fn handle_push_request(req: Request) -> Response<Payload> {
         }
     };
 
-    // Convert to flat LogRecords. Later these will be sent to the queue.
     let records = push_req.into_log_records();
     tracing::info!(count = records.len(), "Converted push request to LogRecords");
+
+    // Push each record onto the queue. If the queue is full, return 503 so the
+    // client knows to back off rather than silently dropping records.
+    let mut dropped = 0usize;
+    for record in records {
+        if let Err(QueueError::Full) = sender.try_send(record) {
+            dropped += 1;
+        }
+    }
+
+    if dropped > 0 {
+        tracing::warn!(dropped, "Queue full — dropped records");
+        return bad_request("Queue full, try again later", http::StatusCode::SERVICE_UNAVAILABLE);
+    }
 
     let resp_body = Bytes::new().into();
     let payload = Payload::Fixed(FixedPayload::new(resp_body));
@@ -155,18 +170,19 @@ fn not_found() -> Response<Payload> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::PushRequest;
+    use crate::ingest::queue;
+    use crate::model::{PushRequest, Stream};
     use hashbrown::HashMap;
     use http::Method;
 
-    /// Build a request with no body for testing. Same idea as building
-    /// *http.Request in Go tests.
+    // -------------------------------------------------------------------------
+    // Helpers
+    // -------------------------------------------------------------------------
+
+    /// Build an HTTP request with an optional fixed body.
     fn request(method: Method, path: &str, body: Option<impl Into<Bytes>>) -> Request {
         let payload = match body {
-            Some(bytes) => {
-                let resp_body = bytes.into();
-                Payload::Fixed(FixedPayload::new(resp_body))
-            }
+            Some(bytes) => Payload::Fixed(FixedPayload::new(bytes.into())),
             None => Payload::None,
         };
         http::Request::builder()
@@ -176,71 +192,242 @@ mod tests {
             .unwrap()
     }
 
-    #[monoio::test]
-    async fn get_root_returns_ok() {
-        let req = request(Method::GET, "/", None::<Bytes>);
-        let res = handle_request(req).await;
-        assert_eq!(res.status(), http::StatusCode::OK);
-    }
-
-    #[monoio::test]
-    async fn post_ping_returns_ok() {
-        let req = request(Method::POST, "/ping", None::<Bytes>);
-        let res = handle_request(req).await;
-        assert_eq!(res.status(), http::StatusCode::OK);
-    }
-
-    #[monoio::test]
-    async fn unknown_path_returns_not_found() {
-        let req = request(Method::GET, "/unknown", None::<Bytes>);
-        let res = handle_request(req).await;
-        assert_eq!(res.status(), http::StatusCode::NOT_FOUND);
-    }
-
-    #[monoio::test]
-    async fn wrong_method_on_root_returns_not_found() {
-        let req = request(Method::POST, "/", None::<Bytes>);
-        let res = handle_request(req).await;
-        assert_eq!(res.status(), http::StatusCode::NOT_FOUND);
-    }
-
-    #[monoio::test]
-    async fn loki_endpoint_respond_ok() {
+    /// Build a minimal valid Loki JSON body with one stream and one log line.
+    fn loki_body(ts: &str, line: &str, job: &str) -> Vec<u8> {
         let push_req = PushRequest {
-            streams: vec![model::Stream {
-                stream: HashMap::from([
-                    ("job".to_string(), "test".to_string()),
-                    ("instance".to_string(), "localhost".to_string()),
-                ]),
+            streams: vec![Stream {
+                stream: HashMap::from([("job".to_string(), job.to_string())]),
+                values: vec![(ts.to_string(), line.to_string())],
+            }],
+        };
+        serde_json::to_vec(&push_req).unwrap()
+    }
+
+    /// Create a queue with ample capacity for tests that don't test backpressure.
+    fn test_queue() -> (LogSender, flume::Receiver<crate::model::LogRecord>) {
+        queue::create(1_000)
+    }
+
+    // -------------------------------------------------------------------------
+    // Routing tests
+    // -------------------------------------------------------------------------
+
+    #[monoio::test]
+    async fn get_root_returns_200() {
+        let (sender, _rx) = test_queue();
+        let req = request(Method::GET, "/", None::<Bytes>);
+        let res = handle_request(req, sender).await;
+        assert_eq!(res.status(), http::StatusCode::OK);
+    }
+
+    #[monoio::test]
+    async fn post_ping_returns_200() {
+        let (sender, _rx) = test_queue();
+        let req = request(Method::POST, "/ping", None::<Bytes>);
+        let res = handle_request(req, sender).await;
+        assert_eq!(res.status(), http::StatusCode::OK);
+    }
+
+    #[monoio::test]
+    async fn unknown_path_returns_404() {
+        let (sender, _rx) = test_queue();
+        let req = request(Method::GET, "/unknown", None::<Bytes>);
+        let res = handle_request(req, sender).await;
+        assert_eq!(res.status(), http::StatusCode::NOT_FOUND);
+    }
+
+    #[monoio::test]
+    async fn wrong_method_on_root_returns_404() {
+        let (sender, _rx) = test_queue();
+        let req = request(Method::POST, "/", None::<Bytes>);
+        let res = handle_request(req, sender).await;
+        assert_eq!(res.status(), http::StatusCode::NOT_FOUND);
+    }
+
+    // -------------------------------------------------------------------------
+    // Loki push endpoint — HTTP response codes
+    // -------------------------------------------------------------------------
+
+    #[monoio::test]
+    async fn valid_loki_push_returns_204() {
+        let (sender, _rx) = test_queue();
+        let body = loki_body("1700000000000000000", "hello world", "test");
+        let req = request(Method::POST, "/loki/api/v1/push", Some(body));
+        let res = handle_request(req, sender).await;
+        assert_eq!(res.status(), http::StatusCode::NO_CONTENT);
+    }
+
+    #[monoio::test]
+    async fn invalid_json_returns_400() {
+        let (sender, _rx) = test_queue();
+        let req = request(
+            Method::POST,
+            "/loki/api/v1/push",
+            Some(b"not json at all".as_ref()),
+        );
+        let res = handle_request(req, sender).await;
+        assert_eq!(res.status(), http::StatusCode::BAD_REQUEST);
+    }
+
+    #[monoio::test]
+    async fn empty_body_returns_400() {
+        let (sender, _rx) = test_queue();
+        let req = request(Method::POST, "/loki/api/v1/push", None::<Bytes>);
+        let res = handle_request(req, sender).await;
+        assert_eq!(res.status(), http::StatusCode::BAD_REQUEST);
+    }
+
+    #[monoio::test]
+    async fn empty_streams_array_returns_204() {
+        // A syntactically valid payload with zero streams is accepted — there's
+        // nothing to enqueue, but the request itself is well-formed.
+        let (sender, _rx) = test_queue();
+        let body = serde_json::to_vec(&PushRequest { streams: vec![] }).unwrap();
+        let req = request(Method::POST, "/loki/api/v1/push", Some(body));
+        let res = handle_request(req, sender).await;
+        assert_eq!(res.status(), http::StatusCode::NO_CONTENT);
+    }
+
+    // -------------------------------------------------------------------------
+    // Loki push endpoint — records actually reach the queue
+    // -------------------------------------------------------------------------
+
+    #[monoio::test]
+    async fn push_enqueues_one_record_per_log_line() {
+        let (sender, rx) = test_queue();
+
+        let push_req = PushRequest {
+            streams: vec![Stream {
+                stream: HashMap::from([("job".to_string(), "svc".to_string())]),
                 values: vec![
-                    ("timestamp".to_string(), "1234567890".to_string()),
-                    ("line".to_string(), "This is a log line".to_string()),
+                    ("1000000000000000000".to_string(), "line one".to_string()),
+                    ("2000000000000000000".to_string(), "line two".to_string()),
+                    ("3000000000000000000".to_string(), "line three".to_string()),
                 ],
             }],
         };
         let body = serde_json::to_vec(&push_req).unwrap();
-
         let req = request(Method::POST, "/loki/api/v1/push", Some(body));
-        let res = handle_request(req);
+        let res = handle_request(req, sender).await;
 
-        assert_eq!(res.await.status(), http::StatusCode::NO_CONTENT);
+        assert_eq!(res.status(), http::StatusCode::NO_CONTENT);
+        // Exactly 3 records must be in the channel — one per value.
+        assert_eq!(rx.len(), 3);
+    }
+
+    #[monoio::test]
+    async fn push_enqueued_records_have_correct_fields() {
+        let (sender, rx) = test_queue();
+        let body = loki_body("1700000000000000000", "my log line", "my-job");
+        let req = request(Method::POST, "/loki/api/v1/push", Some(body));
+        handle_request(req, sender).await;
+
+        let record = rx.try_recv().expect("expected one record in queue");
+        assert_eq!(record.ts_nanos, 1700000000000000000_i64);
+        assert_eq!(record.line, "my log line");
+        assert_eq!(record.labels, vec![("job".to_string(), "my-job".to_string())]);
+    }
+
+    #[monoio::test]
+    async fn push_multiple_streams_all_records_enqueued() {
+        let (sender, rx) = test_queue();
+
+        let push_req = PushRequest {
+            streams: vec![
+                Stream {
+                    stream: HashMap::from([("job".to_string(), "frontend".to_string())]),
+                    values: vec![("1000000000000000000".to_string(), "fe".to_string())],
+                },
+                Stream {
+                    stream: HashMap::from([("job".to_string(), "backend".to_string())]),
+                    values: vec![
+                        ("2000000000000000000".to_string(), "be1".to_string()),
+                        ("3000000000000000000".to_string(), "be2".to_string()),
+                    ],
+                },
+            ],
+        };
+        let body = serde_json::to_vec(&push_req).unwrap();
+        let req = request(Method::POST, "/loki/api/v1/push", Some(body));
+        let res = handle_request(req, sender).await;
+
+        assert_eq!(res.status(), http::StatusCode::NO_CONTENT);
+        // 1 from frontend + 2 from backend = 3 total
+        assert_eq!(rx.len(), 3);
+    }
+
+    #[monoio::test]
+    async fn invalid_json_enqueues_nothing() {
+        let (sender, rx) = test_queue();
+        let req = request(
+            Method::POST,
+            "/loki/api/v1/push",
+            Some(b"garbage".as_ref()),
+        );
+        handle_request(req, sender).await;
+        assert_eq!(rx.len(), 0);
     }
 
     // -------------------------------------------------------------------------
-    // Integration-style test
+    // Backpressure: full queue returns 503
+    // -------------------------------------------------------------------------
+
+    #[monoio::test]
+    async fn full_queue_returns_503() {
+        // Create a queue with capacity 1 and fill it before the request.
+        let (sender, _rx) = queue::create(1);
+        let body_prefill = loki_body("1000000000000000000", "filler", "job");
+        let req_prefill = request(Method::POST, "/loki/api/v1/push", Some(body_prefill));
+        let res_prefill = handle_request(req_prefill, sender.clone()).await;
+        assert_eq!(res_prefill.status(), http::StatusCode::NO_CONTENT);
+
+        // Now the queue is full. The next push must be rejected.
+        let body = loki_body("2000000000000000000", "overflow", "job");
+        let req = request(Method::POST, "/loki/api/v1/push", Some(body));
+        let res = handle_request(req, sender).await;
+        assert_eq!(res.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[monoio::test]
+    async fn full_queue_enqueues_nothing_on_overflow() {
+        // With capacity 1 already occupied, a second push must not partially
+        // enqueue — the queue must stay at exactly 1 record.
+        let (sender, rx) = queue::create(1);
+
+        let body1 = loki_body("1000000000000000000", "first", "job");
+        handle_request(
+            request(Method::POST, "/loki/api/v1/push", Some(body1)),
+            sender.clone(),
+        )
+        .await;
+        assert_eq!(rx.len(), 1);
+
+        let body2 = loki_body("2000000000000000000", "second", "job");
+        handle_request(
+            request(Method::POST, "/loki/api/v1/push", Some(body2)),
+            sender,
+        )
+        .await;
+        // Must still be 1 — overflow was rejected in full, not partially.
+        assert_eq!(rx.len(), 1);
+    }
+
+    // -------------------------------------------------------------------------
+    // Integration-style test: real TCP socket
     // -------------------------------------------------------------------------
 
     #[monoio::test_all(timer_enabled = true)]
-    async fn get_root_over_tcp_returns_200_and_welcome_body() {
+    async fn legacy_get_root_over_tcp_returns_200_and_welcome_body() {
         use monoio::io::{AsyncReadRent, AsyncWriteRentExt};
         use monoio::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        let (sender, _rx) = test_queue();
 
         monoio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            let _ = handle_connection(stream).await;
+            let _ = handle_connection(stream, sender).await;
         });
 
         let mut stream = monoio::net::TcpStream::connect(addr).await.unwrap();
