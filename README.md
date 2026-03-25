@@ -3,6 +3,8 @@
 **Hugi** is a high-performance, Loki-compatible log ingestor written in Rust, designed for **very low-latency ingestion** and **fast Parquet-based storage**.
 The name comes from Norse mythology: *Hugi* is the embodiment of **thought**, and “no one can run faster than thought.”
 
+> **Status:** Hugi is very much a **work in progress**. It is **not suitable for production** yet: behavior, APIs, durability guarantees, and on-disk formats are still evolving. Use it for learning, experiments, and early feedback—not for critical workloads.
+
 ***
 
 ## 1. Goals and Non‑Goals
