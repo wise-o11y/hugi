@@ -39,3 +39,12 @@ clean:
 lint:
 	@cargo clippy --all-targets --all-features -- -D warnings
 	@cargo fmt --all
+
+local-check:
+	cargo check
+
+local-test:
+	cargo test
+
+local-run:
+	cargo run

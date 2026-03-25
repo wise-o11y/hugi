@@ -15,6 +15,8 @@
 //! The writer currently just logs batches. Parquet writing will replace that.
 
 use crate::model::LogRecord;
+use crate::writer;
+use std::path::PathBuf;
 use thiserror::Error;
 
 // -----------------------------------------------------------------------------
@@ -115,18 +117,40 @@ pub async fn run_writer(rx: flume::Receiver<LogRecord>, batch_size: usize) {
     }
 }
 
-/// Process one batch of records.
-///
-/// For now this just logs the batch. Phase 3 will replace this with Arrow
-/// RecordBatch construction and Parquet writing.
+/// Root directory for Parquet output. Override with `HUGI_DATA_DIR`.
+fn data_root() -> PathBuf {
+    std::env::var("HUGI_DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("data"))
+}
+
+/// Process one batch of records: write a Parquet file under `data/` (or `HUGI_DATA_DIR`).
 async fn flush_batch(batch: &[LogRecord]) {
-    tracing::info!(
-        count = batch.len(),
-        first_ts = batch.first().map(|r| r.ts_nanos).unwrap_or(0),
-        last_ts  = batch.last().map(|r| r.ts_nanos).unwrap_or(0),
-        "Flushing batch (stub — Parquet writing not yet implemented)",
-    );
-    // TODO Phase 3: convert batch to Arrow RecordBatch and write Parquet file.
+    let root = data_root();
+    let count = batch.len();
+    let first_ts = batch.first().map(|r| r.ts_nanos).unwrap_or(0);
+    let last_ts = batch.last().map(|r| r.ts_nanos).unwrap_or(0);
+
+    match writer::write_log_batch(batch, &root) {
+        Ok(path) => {
+            tracing::info!(
+                count,
+                first_ts,
+                last_ts,
+                path = %path.display(),
+                "Wrote Parquet batch",
+            );
+        }
+        Err(e) => {
+            tracing::error!(
+                count,
+                first_ts,
+                last_ts,
+                error = %e,
+                "Failed to write Parquet batch",
+            );
+        }
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -140,6 +164,8 @@ mod tests {
     fn make_record(ts_nanos: i64, line: &str) -> LogRecord {
         LogRecord {
             ts_nanos,
+            tenant: "test".to_string(),
+            job: "test".to_string(),
             line: line.to_string(),
             labels: vec![("job".to_string(), "test".to_string())],
         }
