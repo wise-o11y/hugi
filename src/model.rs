@@ -24,12 +24,22 @@ pub struct LogRecord {
     pub labels: Vec<(String, String)>,
 }
 
+fn default_empty_tenant() -> &'static str {
+    ""
+}
+
 /// Loki Push API payload root.
 ///
 /// This matches the external JSON shape and is used only at the
 /// ingestion boundary.
+///
+/// Real Loki clients (Promtail, Grafana Agent, xk6-loki, etc.) send only
+/// `streams` in the body; the tenant is taken from `X-Scope-Orgid`. Serde must
+/// not require `tenant` in JSON — see `http::handle_push_request`, which fills
+/// it from that header after parse.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PushRequest<'a> {
+    #[serde(borrow, default = "default_empty_tenant")]
     pub tenant: &'a str,
     pub streams: Vec<Stream>,
 }
@@ -51,8 +61,13 @@ impl<'a> PushRequest<'a> {
 
         // `self` is consumed here, so we can move strings out without cloning.
         for stream in self.streams {
-            // Convert label map → Vec<(String,String)> for per-line clones.
-            let labels: Vec<(String, String)> = stream.stream.into_iter().collect();
+            // Trim keys so buggy clients (e.g. xk6-loki JSON) cannot smuggle leading
+            // spaces; Loki label names must not contain surrounding whitespace.
+            let labels: Vec<(String, String)> = stream
+                .stream
+                .into_iter()
+                .map(|(k, v)| (k.trim().to_string(), v))
+                .collect();
 
             for (ts_str, line) in stream.values {
                 // Loki timestamps are nanosecond Unix epoch as a decimal string.
@@ -92,6 +107,14 @@ mod tests {
                 .map(|(ts, line)| (ts.to_string(), line.to_string()))
                 .collect(),
         }
+    }
+
+    #[test]
+    fn push_request_deserializes_without_tenant_like_loki_clients() {
+        let json = r#"{"streams":[]}"#;
+        let req: PushRequest<'_> = serde_json::from_str(json).unwrap();
+        assert_eq!(req.tenant, "");
+        assert!(req.streams.is_empty());
     }
 
     #[test]
@@ -217,5 +240,25 @@ mod tests {
 
         assert_eq!(records.len(), 1);
         assert!(records[0].labels.is_empty());
+    }
+
+    #[test]
+    fn label_keys_are_trimmed() {
+        let mut map = StreamLabels::new();
+        map.insert(" job".to_string(), "my-job".to_string());
+        map.insert("env ".to_string(), "dev".to_string());
+        let req = PushRequest {
+            tenant: "t1",
+            streams: vec![Stream {
+                stream: map,
+                values: vec![("1700000000000000000".to_string(), "hello".to_string())],
+            }],
+        };
+        let records = req.into_log_records();
+
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].job, "my-job");
+        assert!(records[0].labels.contains(&("job".to_string(), "my-job".to_string())));
+        assert!(records[0].labels.contains(&("env".to_string(), "dev".to_string())));
     }
 }

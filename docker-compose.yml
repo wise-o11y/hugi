@@ -11,10 +11,9 @@ services:
       - .:/app
       # Cache the cargo crates downwloads in a named volume
       - hugi-cargo-registry:/root/.cargo/registry
-      # Save the data directory in a named volume
-      - hugi-data:/app/data
     command: ["cargo", "run", "--release"]
+    ports:
+      - "8084:8084"
 
 volumes:
   hugi-cargo-registry:
-  hugi-data:

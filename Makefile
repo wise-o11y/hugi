@@ -17,6 +17,12 @@ help:
 	@echo "  make clean   Remove container and built image."
 	@echo ""
 
+up:
+	$(COMPOSE) up -d
+
+logs:
+	$(COMPOSE) logs -f
+
 build:
 	$(COMPOSE) build
 

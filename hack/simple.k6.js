@@ -1,56 +1,54 @@
 import { check, sleep } from 'k6';
 import loki from 'k6/x/loki';
 
-/**
- * URL used for push and query requests
- * Path is automatically appended by the client
- * @constant {string}
- */
-const BASE_URL = `http://localhost:8084`;
+const BASE_URL = "http://localhost:8084";
+const KB = 1024;
+const MB = KB * KB;
 
-/**
- * Client timeout for read and write in milliseconds
- * @constant {number}
- */
-const timeout = 5000;
-
-/**
- * Ratio between Protobuf and JSON encoded payloads when pushing logs to Loki
- * @constant {number}
- */
-const ratio = 0.5;
-
-/**
- * Cardinality for labels
- * @constant {object}
- */
-const cardinality = {
-  "app": 5,
-  "namespace": 5
-};
-
-/**
- * Execution options
- */
 export const options = {
-  vus: 10,
-  iterations: 10,
+  vus: 1,
+  iterations: 100,
 };
 
-/**
- * Create configuration object
- */
-const conf = new loki.Config(BASE_URL, timeout, ratio, cardinality);
+const labels = loki.Labels({
+  "format": ["logfmt"], // must contain at least one of the supported log formats
+  "os": ["linux"],
+  "job": ["hugi-loadtest"], // We need to set this for ingest to work
+  "cluster": ["k3d", "minikube"],
+  "namespace": ["loki-prod", "loki-dev"],
+  "container": ["distributor", "ingester", "querier", "query-frontend", "query-scheduler", "index-gateway", "compactor"],
+  "instance": ["localhost"], // overrides the `instance` label which is otherwise derived from the hostname and VU
+});
 
-/**
- * Create Loki client
- */
+// 0.0 means no protobuf requests, 1.0 means only protobuf requests
+const protobufRequestRatio = 0.0;
+const conf = new loki.Config(BASE_URL, 10000, protobufRequestRatio, {}, labels);
 const client = new loki.Client(conf);
 
 export default () => {
-  // Push a batch of 2 streams with a payload size between 500KB and 1MB
-  let res = client.pushParameterized(2, 512 * 1024, 1024 * 1024);
-  // A successful push request returns HTTP status 204
-  check(res, { 'successful write': (res) => res.status == 204 });
+  let res = client.pushParameterized(10, 200 * KB, 2 * MB);
+  check(res,
+    {
+      'successful write': (res) => {
+        let success = res.status == 204;
+        if (!success) console.log("write", res.status, res.body);
+        return success;
+      },
+    }
+  );
+  // // let resp = client.labelsQuery("1m").body;
+  // // let labels = JSON.parse(resp).data;
+  // // labels.forEach((label) => {
+  // //   res = client.labelValuesQuery(label, "1m")
+  // //   check(res,
+  // //     {
+  // //       'successful read': (res) => {
+  // //         let success = res.status == 200;
+  // //         if (!success) console.log("read", label, res.status, res.body);
+  // //         return success;
+  // //       },
+  // //     }
+  // //   );
+  // })
   sleep(1);
-}
+};

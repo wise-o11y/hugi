@@ -1,13 +1,16 @@
-//! Build a fixed schema Parquet file from a slice of `LogRecord`.
+//! Build a Parquet file from a slice of `LogRecord`.
 //!
-//! Schema: `timestamp`, `tenant`, `job`, `line`, `labels_keys`, `labels_values`.
+//! Schema: fixed prefix `timestamp`, `tenant`, `job` (ordering / partition keys), then one
+//! nullable UTF-8 column per distinct label key in the batch (excluding `tenant` and `job`,
+//! which are already first-class fields), then `line`. No list-encoded labels.
 
 use crate::model::LogRecord;
-use arrow::array::builder::{ListBuilder, StringBuilder};
+use arrow::array::builder::StringBuilder;
 use arrow::array::ArrayRef;
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use chrono::{Datelike, TimeZone, Timelike, Utc};
+use hashbrown::HashSet;
 use parquet::arrow::arrow_writer::ArrowWriter;
 use parquet::file::properties::WriterProperties;
 use std::path::{Path, PathBuf};
@@ -17,28 +20,88 @@ use std::{fs, io};
 
 static FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
-// Fixed schema: labels are stored as two parallel list columns.
-fn log_schema() -> Schema {
+/// Reserved label keys that map to first-class columns (ordering columns after `timestamp`).
+const ORDERING_LABEL_KEYS: [&str; 2] = ["tenant", "job"];
+
+fn base_schema_prefix() -> Schema {
     Schema::new(vec![
         Field::new("timestamp", DataType::Int64, false),
         Field::new("tenant", DataType::Utf8, false),
         Field::new("job", DataType::Utf8, false),
-        Field::new("line", DataType::Utf8, false),
-        Field::new(
-            "labels_keys",
-            DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
-            false,
-        ),
-        Field::new(
-            "labels_values",
-            DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
-            false,
-        ),
     ])
 }
 
+fn line_field() -> Field {
+    Field::new("line", DataType::Utf8, false)
+}
+
+/// Arrow-safe column name for a Loki label key (keep readable, avoid empty names).
+fn label_to_column_name(key: &str) -> String {
+    if key.is_empty() {
+        return "label_empty".to_string();
+    }
+    let mut s: String = key
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if s
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_digit())
+    {
+        s.insert(0, 'k');
+    }
+    s
+}
+
+/// Distinct label keys in this batch, excluding those represented by `tenant` / `job` columns.
+fn indexed_label_keys(batch: &[LogRecord]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    for r in batch {
+        for (k, _) in &r.labels {
+            if ORDERING_LABEL_KEYS.iter().any(|&reserved| reserved == k) {
+                continue;
+            }
+            seen.insert(k.clone());
+        }
+    }
+    let mut keys: Vec<String> = seen.into_iter().collect();
+    keys.sort();
+    keys
+}
+
+fn schema_for_labels(label_keys: &[String]) -> Schema {
+    let fields: Vec<Field> = label_keys
+        .iter()
+        .map(|k| Field::new(label_to_column_name(k), DataType::Utf8, true))
+        .collect();
+    Schema::new(fields)
+}
+
+fn build_merged_schema(label_keys: &[String]) -> io::Result<Arc<Schema>> {
+    let merged = Schema::try_merge([
+        base_schema_prefix(),
+        schema_for_labels(label_keys),
+        Schema::new(vec![line_field()]),
+    ])
+    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    Ok(Arc::new(merged))
+}
+
+fn label_lookup<'a>(labels: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    labels
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
+}
+
 fn sanitize_path_component(s: &str) -> String {
-    // Keep it simple: avoid path separators and NULs.
     s.chars()
         .map(|c| match c {
             '/' | '\\' | '\0' => '_',
@@ -47,7 +110,6 @@ fn sanitize_path_component(s: &str) -> String {
         .collect()
 }
 
-/// Partition directory and file name from the first record's timestamp (UTC hour bucket).
 fn parquet_path_for_batch(batch: &[LogRecord], data_root: &Path) -> PathBuf {
     let ts = batch
         .first()
@@ -72,7 +134,6 @@ fn parquet_path_for_batch(batch: &[LogRecord], data_root: &Path) -> PathBuf {
         .map(|r| sanitize_path_component(&r.job))
         .unwrap_or_else(|| "unknown-job".to_string());
 
-    // Partition by key first, then by hour bucket.
     let dir = data_root
         .join(tenant)
         .join(job)
@@ -95,15 +156,18 @@ pub fn write_log_batch(batch: &[LogRecord], data_root: &Path) -> io::Result<Path
         ));
     }
 
-    let schema = Arc::new(log_schema());
+    let label_keys = indexed_label_keys(batch);
+    let schema = build_merged_schema(&label_keys)?;
 
     let mut ts_col = Vec::with_capacity(batch.len());
     let mut tenant_col = Vec::with_capacity(batch.len());
     let mut job_col = Vec::with_capacity(batch.len());
     let mut line_col = Vec::with_capacity(batch.len());
 
-    let mut keys_list = ListBuilder::new(StringBuilder::new());
-    let mut vals_list = ListBuilder::new(StringBuilder::new());
+    let mut label_builders: Vec<StringBuilder> = label_keys
+        .iter()
+        .map(|_| StringBuilder::with_capacity(batch.len(), batch.len() * 8))
+        .collect();
 
     for r in batch {
         ts_col.push(r.ts_nanos);
@@ -111,41 +175,28 @@ pub fn write_log_batch(batch: &[LogRecord], data_root: &Path) -> io::Result<Path
         job_col.push(r.job.clone());
         line_col.push(r.line.clone());
 
-        {
-            let kb = keys_list.values();
-            for (k, _) in &r.labels {
-                kb.append_value(k);
+        for (builder, key) in label_builders.iter_mut().zip(&label_keys) {
+            match label_lookup(&r.labels, key) {
+                Some(v) => builder.append_value(v),
+                None => builder.append_null(),
             }
-            keys_list.append(true);
-        }
-        {
-            let vb = vals_list.values();
-            for (_, v) in &r.labels {
-                vb.append_value(v);
-            }
-            vals_list.append(true);
         }
     }
 
-    let ts_arr = arrow::array::Int64Array::from(ts_col);
-    let tenant_arr = arrow::array::StringArray::from(tenant_col);
-    let job_arr = arrow::array::StringArray::from(job_col);
-    let line_arr = arrow::array::StringArray::from(line_col);
-    let keys_arr = keys_list.finish();
-    let vals_arr = vals_list.finish();
+    let mut columns: Vec<ArrayRef> = vec![
+        Arc::new(arrow::array::Int64Array::from(ts_col)) as ArrayRef,
+        Arc::new(arrow::array::StringArray::from(tenant_col)) as ArrayRef,
+        Arc::new(arrow::array::StringArray::from(job_col)) as ArrayRef,
+    ];
 
-    let batch_rb = RecordBatch::try_new(
-        Arc::clone(&schema),
-        vec![
-            Arc::new(ts_arr) as ArrayRef,
-            Arc::new(tenant_arr) as ArrayRef,
-            Arc::new(job_arr) as ArrayRef,
-            Arc::new(line_arr) as ArrayRef,
-            Arc::new(keys_arr) as ArrayRef,
-            Arc::new(vals_arr) as ArrayRef,
-        ],
-    )
-    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    for mut b in label_builders {
+        columns.push(Arc::new(b.finish()) as ArrayRef);
+    }
+
+    columns.push(Arc::new(arrow::array::StringArray::from(line_col)) as ArrayRef);
+
+    let batch_rb = RecordBatch::try_new(Arc::clone(&schema), columns)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
 
     let path = parquet_path_for_batch(batch, data_root);
     if let Some(parent) = path.parent() {
@@ -217,5 +268,16 @@ mod tests {
         let batches: Vec<_> = reader.map(|r| r.unwrap()).collect();
         assert_eq!(batches.len(), 1);
         assert_eq!(batches[0].num_rows(), 2);
+        let batch_schema = batches[0].schema();
+        let names: Vec<_> = batch_schema
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["timestamp", "tenant", "job", "env", "line"],
+            "ordering: timestamp, tenant, job, indexed labels, line"
+        );
     }
 }
