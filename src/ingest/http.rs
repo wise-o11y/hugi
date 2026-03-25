@@ -176,8 +176,7 @@ fn not_found() -> Response<Payload> {
 mod tests {
     use super::*;
     use crate::ingest::queue;
-    use crate::model::{PushRequest, Stream};
-    use hashbrown::HashMap;
+    use crate::model::{PushRequest, Stream, StreamLabels};
     use http::Method;
 
     // -------------------------------------------------------------------------
@@ -199,10 +198,12 @@ mod tests {
 
     /// Build a minimal valid Loki JSON body with one stream and one log line.
     fn loki_body(ts: &str, line: &str, job: &str) -> Vec<u8> {
+        let mut stream = StreamLabels::new();
+        stream.insert("job".to_string(), job.to_string());
         let push_req = PushRequest {
             tenant: "my-tenant",
             streams: vec![Stream {
-                stream: HashMap::from([("job".to_string(), job.to_string())]),
+                stream,
                 values: vec![(ts.to_string(), line.to_string())],
             }],
         };
@@ -302,10 +303,12 @@ mod tests {
     async fn push_enqueues_one_record_per_log_line() {
         let (sender, rx) = test_queue();
 
+        let mut stream = StreamLabels::new();
+        stream.insert("job".to_string(), "svc".to_string());
         let push_req = PushRequest {
             tenant: "my-tenant",
             streams: vec![Stream {
-                stream: HashMap::from([("job".to_string(), "svc".to_string())]),
+                stream,
                 values: vec![
                     ("1000000000000000000".to_string(), "line one".to_string()),
                     ("2000000000000000000".to_string(), "line two".to_string()),
@@ -350,15 +353,19 @@ mod tests {
     async fn push_multiple_streams_all_records_enqueued() {
         let (sender, rx) = test_queue();
 
+        let mut fe = StreamLabels::new();
+        fe.insert("job".to_string(), "frontend".to_string());
+        let mut be = StreamLabels::new();
+        be.insert("job".to_string(), "backend".to_string());
         let push_req = PushRequest {
             tenant: "my-tenant",
             streams: vec![
                 Stream {
-                    stream: HashMap::from([("job".to_string(), "frontend".to_string())]),
+                    stream: fe,
                     values: vec![("1000000000000000000".to_string(), "fe".to_string())],
                 },
                 Stream {
-                    stream: HashMap::from([("job".to_string(), "backend".to_string())]),
+                    stream: be,
                     values: vec![
                         ("2000000000000000000".to_string(), "be1".to_string()),
                         ("3000000000000000000".to_string(), "be2".to_string()),

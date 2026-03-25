@@ -7,6 +7,9 @@
 use hashbrown::HashMap;
 use serde::{Deserialize, Serialize};
 
+/// Loki stream label set (`stream` JSON object). `hashbrown` on the ingest hot path (monoio: one writer / core).
+pub type StreamLabels = HashMap<String, String>;
+
 /// Internal representation of a single log entry after parsing.
 ///
 /// Concept: **owned data vs borrowed data**
@@ -34,7 +37,7 @@ pub struct PushRequest<'a> {
 /// A single Loki stream (labels + values).
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Stream {
-    pub stream: HashMap<String, String>,
+    pub stream: StreamLabels,
     pub values: Vec<(String, String)>,
 }
 
@@ -48,8 +51,7 @@ impl<'a> PushRequest<'a> {
 
         // `self` is consumed here, so we can move strings out without cloning.
         for stream in self.streams {
-            // Convert HashMap<String,String> → Vec<(String,String)>.
-            // `into_iter()` yields owned (k, v) pairs — no allocation needed.
+            // Convert label map → Vec<(String,String)> for per-line clones.
             let labels: Vec<(String, String)> = stream.stream.into_iter().collect();
 
             for (ts_str, line) in stream.values {
@@ -81,7 +83,7 @@ mod tests {
 
     // Convenience: build a Stream with one label pair and any number of values.
     fn stream(label_k: &str, label_v: &str, values: Vec<(&str, &str)>) -> Stream {
-        let mut map = HashMap::new();
+        let mut map = StreamLabels::new();
         map.insert(label_k.to_string(), label_v.to_string());
         Stream {
             stream: map,
@@ -94,13 +96,17 @@ mod tests {
 
     #[test]
     fn empty_push_request_yields_no_records() {
-        let req = PushRequest { streams: vec![] };
+        let req = PushRequest {
+            tenant: "t1",
+            streams: vec![],
+        };
         assert!(req.into_log_records().is_empty());
     }
 
     #[test]
     fn stream_with_no_values_yields_no_records() {
         let req = PushRequest {
+            tenant: "t1",
             streams: vec![stream("job", "test", vec![])],
         };
         assert!(req.into_log_records().is_empty());
@@ -109,6 +115,7 @@ mod tests {
     #[test]
     fn single_stream_single_value_parses_correctly() {
         let req = PushRequest {
+            tenant: "t1",
             streams: vec![stream(
                 "job",
                 "test",
@@ -129,6 +136,7 @@ mod tests {
     #[test]
     fn single_stream_multiple_values_all_share_same_labels() {
         let req = PushRequest {
+            tenant: "t1",
             streams: vec![stream(
                 "app",
                 "api",
@@ -159,6 +167,7 @@ mod tests {
     #[test]
     fn multiple_streams_are_flattened_into_one_vec() {
         let req = PushRequest {
+            tenant: "t1",
             streams: vec![
                 stream("job", "frontend", vec![("1000000000000000000", "fe log")]),
                 stream("job", "backend", vec![("2000000000000000000", "be log")]),
@@ -185,6 +194,7 @@ mod tests {
     #[test]
     fn malformed_timestamp_falls_back_to_zero() {
         let req = PushRequest {
+            tenant: "t1",
             streams: vec![stream("job", "test", vec![("not-a-number", "some log")])],
         };
         let records = req.into_log_records();
@@ -197,8 +207,9 @@ mod tests {
     #[test]
     fn stream_with_no_labels_produces_records_with_empty_label_vec() {
         let req = PushRequest {
+            tenant: "t1",
             streams: vec![Stream {
-                stream: HashMap::new(),
+                stream: StreamLabels::new(),
                 values: vec![("1000000000000000000".to_string(), "bare log".to_string())],
             }],
         };

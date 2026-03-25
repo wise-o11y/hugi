@@ -1,6 +1,6 @@
 //! Build a fixed schema Parquet file from a slice of `LogRecord`.
 //!
-//! Schema matches README: `timestamp`, `line`, `labels_keys`, `labels_values`.
+//! Schema: `timestamp`, `tenant`, `job`, `line`, `labels_keys`, `labels_values`.
 
 use crate::model::LogRecord;
 use arrow::array::builder::{ListBuilder, StringBuilder};
@@ -17,14 +17,34 @@ use std::{fs, io};
 
 static FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
-// Build the schema from the labels in the batch
+// Fixed schema: labels are stored as two parallel list columns.
 fn log_schema() -> Schema {
     Schema::new(vec![
         Field::new("timestamp", DataType::Int64, false),
         Field::new("tenant", DataType::Utf8, false),
         Field::new("job", DataType::Utf8, false),
         Field::new("line", DataType::Utf8, false),
+        Field::new(
+            "labels_keys",
+            DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+            false,
+        ),
+        Field::new(
+            "labels_values",
+            DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+            false,
+        ),
     ])
+}
+
+fn sanitize_path_component(s: &str) -> String {
+    // Keep it simple: avoid path separators and NULs.
+    s.chars()
+        .map(|c| match c {
+            '/' | '\\' | '\0' => '_',
+            _ => c,
+        })
+        .collect()
 }
 
 /// Partition directory and file name from the first record's timestamp (UTC hour bucket).
@@ -43,7 +63,19 @@ fn parquet_path_for_batch(batch: &[LogRecord], data_root: &Path) -> PathBuf {
     let d = dt.day();
     let h = dt.hour();
 
+    let tenant = batch
+        .first()
+        .map(|r| sanitize_path_component(&r.tenant))
+        .unwrap_or_else(|| "unknown-tenant".to_string());
+    let job = batch
+        .first()
+        .map(|r| sanitize_path_component(&r.job))
+        .unwrap_or_else(|| "unknown-job".to_string());
+
+    // Partition by key first, then by hour bucket.
     let dir = data_root
+        .join(tenant)
+        .join(job)
         .join(format!("{y}"))
         .join(format!("{mo:02}"))
         .join(format!("{d:02}"))
@@ -63,13 +95,11 @@ pub fn write_log_batch(batch: &[LogRecord], data_root: &Path) -> io::Result<Path
         ));
     }
 
-    let base_schema = Arc::new(log_schema());
-    let batch_fields = batch[0].labels.iter()
-    .map(|(k, _)| Field::new(k, DataType::Utf8, true)).collect::<Vec<Field>>();
-    let batch_schema = Schema::new(batch_fields);
-    let schema = Schema::try_merge(vec![base_schema, batch_schema.into()]).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    let schema = Arc::new(log_schema());
 
     let mut ts_col = Vec::with_capacity(batch.len());
+    let mut tenant_col = Vec::with_capacity(batch.len());
+    let mut job_col = Vec::with_capacity(batch.len());
     let mut line_col = Vec::with_capacity(batch.len());
 
     let mut keys_list = ListBuilder::new(StringBuilder::new());
@@ -77,6 +107,8 @@ pub fn write_log_batch(batch: &[LogRecord], data_root: &Path) -> io::Result<Path
 
     for r in batch {
         ts_col.push(r.ts_nanos);
+        tenant_col.push(r.tenant.clone());
+        job_col.push(r.job.clone());
         line_col.push(r.line.clone());
 
         {
@@ -96,6 +128,8 @@ pub fn write_log_batch(batch: &[LogRecord], data_root: &Path) -> io::Result<Path
     }
 
     let ts_arr = arrow::array::Int64Array::from(ts_col);
+    let tenant_arr = arrow::array::StringArray::from(tenant_col);
+    let job_arr = arrow::array::StringArray::from(job_col);
     let line_arr = arrow::array::StringArray::from(line_col);
     let keys_arr = keys_list.finish();
     let vals_arr = vals_list.finish();
@@ -104,6 +138,8 @@ pub fn write_log_batch(batch: &[LogRecord], data_root: &Path) -> io::Result<Path
         Arc::clone(&schema),
         vec![
             Arc::new(ts_arr) as ArrayRef,
+            Arc::new(tenant_arr) as ArrayRef,
+            Arc::new(job_arr) as ArrayRef,
             Arc::new(line_arr) as ArrayRef,
             Arc::new(keys_arr) as ArrayRef,
             Arc::new(vals_arr) as ArrayRef,
@@ -152,6 +188,8 @@ mod tests {
         let records = vec![
             LogRecord {
                 ts_nanos: 1_700_000_000_000_000_000,
+                tenant: "t1".into(),
+                job: "api".into(),
                 line: "hello".into(),
                 labels: vec![
                     ("job".into(), "api".into()),
@@ -160,6 +198,8 @@ mod tests {
             },
             LogRecord {
                 ts_nanos: 1_700_000_000_001_000_000,
+                tenant: "t1".into(),
+                job: "api".into(),
                 line: "world".into(),
                 labels: vec![],
             },

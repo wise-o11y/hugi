@@ -16,6 +16,9 @@
 
 use crate::model::LogRecord;
 use crate::writer;
+use hashbrown::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use thiserror::Error;
 
@@ -83,34 +86,89 @@ impl LogSender {
 pub async fn run_writer(rx: flume::Receiver<LogRecord>, batch_size: usize) {
     tracing::info!(batch_size, "Writer worker started");
 
-    let mut batch: Vec<LogRecord> = Vec::with_capacity(batch_size);
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    struct Key {
+        tenant: String,
+        job: String,
+    }
+
+    #[derive(Debug)]
+    struct Buffer {
+        label_fingerprint: Option<u64>,
+        records: Vec<LogRecord>,
+    }
+
+    impl Buffer {
+        fn new(capacity: usize) -> Self {
+            Self {
+                label_fingerprint: None,
+                records: Vec::with_capacity(capacity),
+            }
+        }
+    }
+
+    fn fingerprint_labels(labels: &[(String, String)]) -> u64 {
+        let mut h = DefaultHasher::new();
+        // Include length and each pair in order (we sort labels before hashing).
+        labels.len().hash(&mut h);
+        for (k, v) in labels {
+            k.hash(&mut h);
+            v.hash(&mut h);
+        }
+        h.finish()
+    }
+
+    let mut buffers: HashMap<Key, Buffer> = HashMap::new();
 
     loop {
         // Block until at least one record arrives (or channel closes).
         match rx.recv_async().await {
             Err(_) => {
                 // All senders dropped — channel is closed. Flush remaining records.
-                if !batch.is_empty() {
-                    flush_batch(&batch).await;
+                for (_key, buf) in buffers.drain() {
+                    if !buf.records.is_empty() {
+                        flush_batch(&buf.records).await;
+                    }
                 }
                 tracing::info!("Writer worker shutting down, channel closed");
                 break;
             }
             Ok(record) => {
-                batch.push(record);
-
-                // Drain whatever else is already queued without blocking.
-                // `try_recv` returns immediately — no await needed.
-                while batch.len() < batch_size {
+                // Process this record plus whatever else is already queued without blocking.
+                let mut pending = Vec::with_capacity(batch_size);
+                pending.push(record);
+                while pending.len() < batch_size {
                     match rx.try_recv() {
-                        Ok(r) => batch.push(r),
-                        Err(_) => break, // nothing more queued right now
+                        Ok(r) => pending.push(r),
+                        Err(_) => break,
                     }
                 }
 
-                if batch.len() >= batch_size {
-                    flush_batch(&batch).await;
-                    batch.clear();
+                for mut r in pending {
+                    // Canonicalize label order so "label set stability" comparisons are meaningful.
+                    // (The ingest path uses an unordered label map; sort for stable fingerprints.)
+                    r.labels.sort_by(|(ka, va), (kb, vb)| ka.cmp(kb).then_with(|| va.cmp(vb)));
+                    let fp = fingerprint_labels(&r.labels);
+
+                    let key = Key {
+                        tenant: r.tenant.clone(),
+                        job: r.job.clone(),
+                    };
+
+                    let buf = buffers.entry(key).or_insert_with(|| Buffer::new(batch_size));
+
+                    if let Some(prev_fp) = buf.label_fingerprint {
+                        if prev_fp != fp && !buf.records.is_empty() {
+                            flush_batch(&buf.records).await;
+                            buf.records.clear();
+                        }
+                    }
+                    buf.label_fingerprint = Some(fp);
+                    buf.records.push(r);
+                    if buf.records.len() >= batch_size {
+                        flush_batch(&buf.records).await;
+                        buf.records.clear();
+                    }
                 }
             }
         }
@@ -228,6 +286,8 @@ mod tests {
         let (tx, rx) = create(10);
         let record = LogRecord {
             ts_nanos: 1700000000000000000,
+            tenant: "test".to_string(),
+            job: "api".to_string(),
             line: "exact line".to_string(),
             labels: vec![
                 ("job".to_string(), "api".to_string()),
