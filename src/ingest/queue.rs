@@ -12,7 +12,12 @@
 //! This is backpressure — the HTTP layer can then return a 503 to the client
 //! rather than accepting work it can't process.
 //!
-//! The writer currently just logs batches. Parquet writing will replace that.
+//! The writer holds **`Vec<LogRecord>`** per `(tenant, job)` buffer until flush to Parquet.
+//! That keeps schema materialization cheap (build Arrow once per flush) but anything not yet
+//! written is **lost on crash** while it sits in memory after dequeue.
+//!
+//! TODO: If stronger durability is required, introduce a **WAL** (append-only spool + replay)
+//! before or alongside this buffer; keep `Vec<LogRecord>` as the hot path for batching.
 
 use crate::model::LogRecord;
 use crate::writer;
@@ -92,9 +97,11 @@ pub async fn run_writer(rx: flume::Receiver<LogRecord>, batch_size: usize) {
         job: String,
     }
 
+    /// In-memory batch before Parquet. See module-level note: no WAL yet — crash drops dequeued rows.
     #[derive(Debug)]
     struct Buffer {
         label_fingerprint: Option<u64>,
+        // TODO(WAL): optional append-after-dequeue spool if we need durability beyond Vec buffering.
         records: Vec<LogRecord>,
     }
 
