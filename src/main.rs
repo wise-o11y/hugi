@@ -13,6 +13,7 @@ use tracing_subscriber::{fmt, EnvFilter};
 
 mod ingest;
 mod model;
+mod writer;
 
 fn init_tracing() {
     // If RUST_LOG is not set, default to info for this crate so request/parse logs show.

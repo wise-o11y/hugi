@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone)]
 pub struct LogRecord {
     pub ts_nanos: i64,
+    pub tenant: String,
+    pub job: String,
     pub line: String,
     pub labels: Vec<(String, String)>,
 }
@@ -24,7 +26,8 @@ pub struct LogRecord {
 /// This matches the external JSON shape and is used only at the
 /// ingestion boundary.
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct PushRequest {
+pub struct PushRequest<'a> {
+    pub tenant: &'a str,
     pub streams: Vec<Stream>,
 }
 
@@ -35,7 +38,7 @@ pub struct Stream {
     pub values: Vec<(String, String)>,
 }
 
-impl PushRequest {
+impl<'a> PushRequest<'a> {
     /// Convert the external Loki representation into a flat list of `LogRecord`s.
     ///
     /// Each `Stream` carries a label set and N `(timestamp, line)` pairs. We
@@ -56,6 +59,8 @@ impl PushRequest {
 
                 records.push(LogRecord {
                     ts_nanos,
+                    tenant: self.tenant.to_string().clone(),
+                    job: labels.iter().find(|(k, _)| k == "job").map(|(_, v)| v.clone()).unwrap_or_default(),
                     line,                   // moved out of the tuple — no clone needed
                     labels: labels.clone(), // each record needs its own copy
                 });
