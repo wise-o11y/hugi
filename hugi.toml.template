@@ -1,0 +1,10 @@
+# Optional repo-local config. Copy to `hugi.toml` (gitignored if you prefer) or point
+# `HUGI_CONFIG_FILE` at a path. Merged with env `HUGI_*` and CLI flags; later layers win.
+#
+#   cp hugi.toml.template hugi.toml
+
+[ingest]
+queue_capacity = 10000
+
+[writer]
+batch_size = 500

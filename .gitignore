@@ -19,3 +19,6 @@ target/
 
 data/
 .cursor/
+
+# Local env for docker-compose / tooling (see `.env.template`).
+.env
