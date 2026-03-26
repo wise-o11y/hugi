@@ -16,6 +16,7 @@ use parquet::file::properties::WriterProperties;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 use std::{fs, io};
 
 static FILE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -155,6 +156,9 @@ pub fn write_log_batch(batch: &[LogRecord], data_root: &Path) -> io::Result<Path
             "cannot write empty batch",
         ));
     }
+    let count = batch.len();
+    let first_ts = batch.first().map(|r| r.ts_nanos).unwrap_or(0);
+    let last_ts = batch.last().map(|r| r.ts_nanos).unwrap_or(0);
 
     let label_keys = indexed_label_keys(batch);
     let schema = build_merged_schema(&label_keys)?;
@@ -203,6 +207,14 @@ pub fn write_log_batch(batch: &[LogRecord], data_root: &Path) -> io::Result<Path
         fs::create_dir_all(parent)?;
     }
 
+    let start_time = Instant::now();
+    tracing::debug!(
+        count,
+        first_ts,
+        last_ts,
+        path = %path.display(),
+        "Cutting new Parquet file"
+    );
     let file = fs::File::create(&path)?;
     let props = WriterProperties::builder()
         .set_compression(parquet::basic::Compression::ZSTD(Default::default()))
@@ -215,7 +227,13 @@ pub fn write_log_batch(batch: &[LogRecord], data_root: &Path) -> io::Result<Path
         .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
     writer
         .close()
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+        .map_err(|e| {
+            tracing::error!(path = %path.display(), error = %e, "Failed to flush/close Parquet file");
+            io::Error::new(io::ErrorKind::Other, e.to_string())
+        })?;
+
+    let duration = start_time.elapsed();
+    tracing::info!(count, path = %path.display(), duration = ?duration, "Flushed/closed Parquet file");
 
     Ok(path)
 }

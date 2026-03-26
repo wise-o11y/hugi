@@ -64,7 +64,7 @@ pub(crate) async fn handle_request(req: Request, sender: LogSender) -> Response<
         (&Method::GET, "/") => ok(Bytes::from_static(b"Welcome to Hugi!")),
         (&Method::POST, "/ping") => ok(Bytes::from_static(b"Pong!")),
         (&Method::POST, "/loki/api/v1/push") => {
-            tracing::info!("Matched POST /loki/api/v1/push, handling push request");
+            tracing::debug!("Matched POST /loki/api/v1/push, handling push request");
             handle_push_request(req, sender).await
         }
         _ => not_found(),
@@ -72,13 +72,13 @@ pub(crate) async fn handle_request(req: Request, sender: LogSender) -> Response<
 }
 
 async fn handle_push_request(req: Request, sender: LogSender) -> Response<Payload> {
-    tracing::info!("handle_push_request: entered");
+    tracing::debug!("handle_push_request: entered");
     let tenant = req.headers().get("x-scope-orgid")
         .and_then(|v| v.to_str().ok()).unwrap_or("fake").to_string();
     let body = req.into_body();
 
     let bytes = read_body_bytes(body).await.unwrap_or_default();
-    tracing::info!(body_len = bytes.len(), "Parsing Loki push body");
+    tracing::debug!(body_len = bytes.len(), "Parsing Loki push body");
     let push_req = match serde_json::from_slice::<model::PushRequest>(&bytes) {
         Ok(mut req) => {
             req.tenant = &tenant;
@@ -91,7 +91,7 @@ async fn handle_push_request(req: Request, sender: LogSender) -> Response<Payloa
     };
 
     let records = push_req.into_log_records();
-    tracing::info!(count = records.len(), "Converted push request to LogRecords");
+    tracing::debug!(count = records.len(), "Converted push request to LogRecords");
 
     // Push each record onto the queue. If the queue is full, return 503 so the
     // client knows to back off rather than silently dropping records.

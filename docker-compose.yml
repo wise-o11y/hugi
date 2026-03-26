@@ -1,5 +1,7 @@
 # Hugi dev/test environment (Linux container for building and testing from macOS).
 # Uses Ubuntu 24.04 for a recent userspace; on a Linux host the kernel is the host's.
+#
+# Local overrides: copy `.env.template` → `.env` (`.env` is gitignored). Compose loads it via `env_file`.
 
 services:
   # Hugi container
@@ -7,6 +9,8 @@ services:
     build: .
     image: hugi-dev:latest
     working_dir: /app
+    env_file:
+      - .env
     volumes:
       - .:/app
       # Cache the cargo crates downwloads in a named volume

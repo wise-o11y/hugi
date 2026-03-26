@@ -13,8 +13,10 @@
 //! rather than accepting work it can't process.
 //!
 //! The writer holds **`Vec<LogRecord>`** per `(tenant, job)` buffer until flush to Parquet.
-//! That keeps schema materialization cheap (build Arrow once per flush) but anything not yet
-//! written is **lost on crash** while it sits in memory after dequeue.
+//! A flush is forced when the **set of label keys** changes (schema shape); differing label
+//! **values** for the same keys do not flush. That keeps schema materialization cheap (build
+//! Arrow once per flush) but anything not yet written is **lost on crash** while it sits in
+//! memory after dequeue.
 //!
 //! TODO: If stronger durability is required, introduce a **WAL** (append-only spool + replay)
 //! before or alongside this buffer; keep `Vec<LogRecord>` as the hot path for batching.
@@ -75,6 +77,20 @@ impl LogSender {
     }
 }
 
+/// Hash the sorted, deduplicated label **keys** for batching. Values are ignored so streams
+/// that share the same label names (different values) can share a Parquet batch and schema.
+fn fingerprint_label_keys(labels: &[(String, String)]) -> u64 {
+    let mut keys: Vec<&str> = labels.iter().map(|(k, _)| k.as_str()).collect();
+    keys.sort();
+    keys.dedup();
+    let mut h = DefaultHasher::new();
+    keys.len().hash(&mut h);
+    for k in keys {
+        k.hash(&mut h);
+    }
+    h.finish()
+}
+
 // -----------------------------------------------------------------------------
 // Writer worker
 // -----------------------------------------------------------------------------
@@ -89,7 +105,7 @@ impl LogSender {
 /// handing them off to the write function. Larger batches = fewer Parquet
 /// files but more latency; smaller batches = lower latency but more files.
 pub async fn run_writer(rx: flume::Receiver<LogRecord>, batch_size: usize) {
-    tracing::info!(batch_size, "Writer worker started");
+    tracing::debug!(batch_size, "Writer worker started");
 
     #[derive(Debug, Clone, PartialEq, Eq, Hash)]
     struct Key {
@@ -114,17 +130,6 @@ pub async fn run_writer(rx: flume::Receiver<LogRecord>, batch_size: usize) {
         }
     }
 
-    fn fingerprint_labels(labels: &[(String, String)]) -> u64 {
-        let mut h = DefaultHasher::new();
-        // Include length and each pair in order (we sort labels before hashing).
-        labels.len().hash(&mut h);
-        for (k, v) in labels {
-            k.hash(&mut h);
-            v.hash(&mut h);
-        }
-        h.finish()
-    }
-
     let mut buffers: HashMap<Key, Buffer> = HashMap::new();
 
     loop {
@@ -137,7 +142,7 @@ pub async fn run_writer(rx: flume::Receiver<LogRecord>, batch_size: usize) {
                         flush_batch(&buf.records).await;
                     }
                 }
-                tracing::info!("Writer worker shutting down, channel closed");
+                tracing::debug!("Writer worker shutting down, channel closed");
                 break;
             }
             Ok(record) => {
@@ -152,10 +157,9 @@ pub async fn run_writer(rx: flume::Receiver<LogRecord>, batch_size: usize) {
                 }
 
                 for mut r in pending {
-                    // Canonicalize label order so "label set stability" comparisons are meaningful.
-                    // (The ingest path uses an unordered label map; sort for stable fingerprints.)
+                    // Sort label pairs for stable hashing and downstream column order.
                     r.labels.sort_by(|(ka, va), (kb, vb)| ka.cmp(kb).then_with(|| va.cmp(vb)));
-                    let fp = fingerprint_labels(&r.labels);
+                    let fp = fingerprint_label_keys(&r.labels);
 
                     let key = Key {
                         tenant: r.tenant.clone(),
@@ -198,7 +202,7 @@ async fn flush_batch(batch: &[LogRecord]) {
 
     match writer::write_log_batch(batch, &root) {
         Ok(path) => {
-            tracing::info!(
+            tracing::debug!(
                 count,
                 first_ts,
                 last_ts,
@@ -225,6 +229,45 @@ async fn flush_batch(batch: &[LogRecord]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fingerprint_label_keys_matches_for_different_values_same_keys() {
+        let a = vec![
+            ("cluster".to_string(), "k3d".to_string()),
+            ("job".to_string(), "j".to_string()),
+        ];
+        let b = vec![
+            ("cluster".to_string(), "minikube".to_string()),
+            ("job".to_string(), "j".to_string()),
+        ];
+        assert_eq!(fingerprint_label_keys(&a), fingerprint_label_keys(&b));
+    }
+
+    #[test]
+    fn fingerprint_label_keys_differs_when_key_set_differs() {
+        let a = vec![
+            ("cluster".to_string(), "k3d".to_string()),
+            ("job".to_string(), "j".to_string()),
+        ];
+        let b = vec![
+            ("app".to_string(), "api".to_string()),
+            ("job".to_string(), "j".to_string()),
+        ];
+        assert_ne!(fingerprint_label_keys(&a), fingerprint_label_keys(&b));
+    }
+
+    #[test]
+    fn fingerprint_label_keys_is_order_invariant() {
+        let a = vec![
+            ("a".to_string(), "1".to_string()),
+            ("b".to_string(), "2".to_string()),
+        ];
+        let b = vec![
+            ("b".to_string(), "2".to_string()),
+            ("a".to_string(), "1".to_string()),
+        ];
+        assert_eq!(fingerprint_label_keys(&a), fingerprint_label_keys(&b));
+    }
 
     fn make_record(ts_nanos: i64, line: &str) -> LogRecord {
         LogRecord {
