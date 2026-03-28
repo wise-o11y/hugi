@@ -64,7 +64,7 @@ pub(crate) async fn handle_request(req: Request, sender: LogSender) -> Response<
         (&Method::GET, "/") => ok(Bytes::from_static(b"Welcome to Hugi!")),
         (&Method::POST, "/ping") => ok(Bytes::from_static(b"Pong!")),
         (&Method::POST, "/loki/api/v1/push") => {
-            tracing::info!("Matched POST /loki/api/v1/push, handling push request");
+            tracing::debug!("Matched POST /loki/api/v1/push, handling push request");
             handle_push_request(req, sender).await
         }
         _ => not_found(),
@@ -72,13 +72,18 @@ pub(crate) async fn handle_request(req: Request, sender: LogSender) -> Response<
 }
 
 async fn handle_push_request(req: Request, sender: LogSender) -> Response<Payload> {
-    tracing::info!("handle_push_request: entered");
+    tracing::debug!("handle_push_request: entered");
+    let tenant = req.headers().get("x-scope-orgid")
+        .and_then(|v| v.to_str().ok()).unwrap_or("fake").to_string();
     let body = req.into_body();
 
     let bytes = read_body_bytes(body).await.unwrap_or_default();
-    tracing::info!(body_len = bytes.len(), "Parsing Loki push body");
+    tracing::debug!(body_len = bytes.len(), "Parsing Loki push body");
     let push_req = match serde_json::from_slice::<model::PushRequest>(&bytes) {
-        Ok(req) => req,
+        Ok(mut req) => {
+            req.tenant = &tenant;
+            req
+        }
         Err(e) => {
             tracing::error!("Failed to parse JSON: {}", e);
             return bad_request("Invalid JSON payload", http::StatusCode::BAD_REQUEST);
@@ -86,7 +91,7 @@ async fn handle_push_request(req: Request, sender: LogSender) -> Response<Payloa
     };
 
     let records = push_req.into_log_records();
-    tracing::info!(count = records.len(), "Converted push request to LogRecords");
+    tracing::debug!(count = records.len(), "Converted push request to LogRecords");
 
     // Push each record onto the queue. If the queue is full, return 503 so the
     // client knows to back off rather than silently dropping records.
@@ -171,8 +176,7 @@ fn not_found() -> Response<Payload> {
 mod tests {
     use super::*;
     use crate::ingest::queue;
-    use crate::model::{PushRequest, Stream};
-    use hashbrown::HashMap;
+    use crate::model::{PushRequest, Stream, StreamLabels};
     use http::Method;
 
     // -------------------------------------------------------------------------
@@ -194,9 +198,12 @@ mod tests {
 
     /// Build a minimal valid Loki JSON body with one stream and one log line.
     fn loki_body(ts: &str, line: &str, job: &str) -> Vec<u8> {
+        let mut stream = StreamLabels::new();
+        stream.insert("job".to_string(), job.to_string());
         let push_req = PushRequest {
+            tenant: "my-tenant",
             streams: vec![Stream {
-                stream: HashMap::from([("job".to_string(), job.to_string())]),
+                stream,
                 values: vec![(ts.to_string(), line.to_string())],
             }],
         };
@@ -282,7 +289,7 @@ mod tests {
         // A syntactically valid payload with zero streams is accepted — there's
         // nothing to enqueue, but the request itself is well-formed.
         let (sender, _rx) = test_queue();
-        let body = serde_json::to_vec(&PushRequest { streams: vec![] }).unwrap();
+        let body = serde_json::to_vec(&PushRequest { tenant: "my-tenant", streams: vec![] }).unwrap();
         let req = request(Method::POST, "/loki/api/v1/push", Some(body));
         let res = handle_request(req, sender).await;
         assert_eq!(res.status(), http::StatusCode::NO_CONTENT);
@@ -296,9 +303,12 @@ mod tests {
     async fn push_enqueues_one_record_per_log_line() {
         let (sender, rx) = test_queue();
 
+        let mut stream = StreamLabels::new();
+        stream.insert("job".to_string(), "svc".to_string());
         let push_req = PushRequest {
+            tenant: "my-tenant",
             streams: vec![Stream {
-                stream: HashMap::from([("job".to_string(), "svc".to_string())]),
+                stream,
                 values: vec![
                     ("1000000000000000000".to_string(), "line one".to_string()),
                     ("2000000000000000000".to_string(), "line two".to_string()),
@@ -328,18 +338,34 @@ mod tests {
         assert_eq!(record.labels, vec![("job".to_string(), "my-job".to_string())]);
     }
 
+    async fn push_enqueued_records_have_correct_tenant() {
+        let (sender, rx) = test_queue();
+        let body = loki_body("1700000000000000000", "my log line", "my-job");
+        let req = request(Method::POST, "/loki/api/v1/push", Some(body));
+        handle_request(req, sender).await;
+
+        let record = rx.try_recv().expect("expected one record in queue");
+        assert_eq!(record.tenant, "my-tenant");
+        assert_eq!(record.job, "my-job");
+    }
+
     #[monoio::test]
     async fn push_multiple_streams_all_records_enqueued() {
         let (sender, rx) = test_queue();
 
+        let mut fe = StreamLabels::new();
+        fe.insert("job".to_string(), "frontend".to_string());
+        let mut be = StreamLabels::new();
+        be.insert("job".to_string(), "backend".to_string());
         let push_req = PushRequest {
+            tenant: "my-tenant",
             streams: vec![
                 Stream {
-                    stream: HashMap::from([("job".to_string(), "frontend".to_string())]),
+                    stream: fe,
                     values: vec![("1000000000000000000".to_string(), "fe".to_string())],
                 },
                 Stream {
-                    stream: HashMap::from([("job".to_string(), "backend".to_string())]),
+                    stream: be,
                     values: vec![
                         ("2000000000000000000".to_string(), "be1".to_string()),
                         ("3000000000000000000".to_string(), "be2".to_string()),

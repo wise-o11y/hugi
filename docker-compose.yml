@@ -1,14 +1,23 @@
 # Hugi dev/test environment (Linux container for building and testing from macOS).
 # Uses Ubuntu 24.04 for a recent userspace; on a Linux host the kernel is the host's.
+#
+# Local overrides: copy `.env.template` → `.env` (`.env` is gitignored). Compose loads it via `env_file`.
 
 services:
+  # Hugi container
   hugi:
     build: .
     image: hugi-dev:latest
     working_dir: /app
+    env_file:
+      - .env
     volumes:
       - .:/app
-    # Default: run tests. Override to run the binary, e.g.:
-    #   docker compose run hugi cargo run
-    #   docker compose run hugi cargo build
-    command: ["cargo", "test"]
+      # Cache the cargo crates downwloads in a named volume
+      - hugi-cargo-registry:/root/.cargo/registry
+    command: ["cargo", "run", "--release"]
+    ports:
+      - "8084:8084"
+
+volumes:
+  hugi-cargo-registry:

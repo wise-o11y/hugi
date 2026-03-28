@@ -3,19 +3,23 @@
 //! Phase 1 goal: monoio-based HTTP server that accepts Loki Push API
 //! requests and validates JSON.
 
+use crate::config::{Cli, HugiConfig};
 use crate::ingest::http::handle_connection;
 use crate::ingest::queue;
+use clap::Parser;
 use monoio::net::TcpListener;
 use tracing::info;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{fmt, EnvFilter};
 
+mod config;
 mod ingest;
 mod model;
+mod writer;
 
 fn init_tracing() {
-    // If RUST_LOG is not set, default to info for this crate so request/parse logs show.
+    // Default `info`: startup and warnings; use `RUST_LOG=hugi=debug` for per-request / writer detail.
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
 
     match std::env::var("RUST_LOG_FORMAT").as_deref() {
@@ -62,12 +66,24 @@ async fn main() {
 
     init_tracing();
 
+    let cli = Cli::parse();
+    let cfg = HugiConfig::load(&cli).unwrap_or_else(|e| {
+        eprintln!("configuration error: {e}");
+        std::process::exit(1);
+    });
+
+    info!(
+        ingest_queue_capacity = cfg.ingest.queue_capacity,
+        writer_batch_size = cfg.writer.batch_size,
+        "Loaded configuration",
+    );
+
     // Create the bounded ingest queue. The sender goes to every HTTP connection;
     // the receiver goes to the writer worker.
-    let (sender, receiver) = queue::create(10_000);
+    let (sender, receiver) = queue::create(cfg.ingest.queue_capacity);
 
     // Spawn the writer worker. It runs until all senders are dropped (shutdown).
-    monoio::spawn(queue::run_writer(receiver, 500));
+    monoio::spawn(queue::run_writer(receiver, cfg.writer.batch_size));
 
     let listener = TcpListener::bind("0.0.0.0:8084").unwrap();
     info!(address = "0.0.0.0:8084", "Starting server on port 8084...");

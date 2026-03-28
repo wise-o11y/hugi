@@ -3,6 +3,9 @@ target/
 .git/
 .gitignore
 
+# Do not bake local secrets or compose env into build context.
+.env
+
 # IDE and OS noise (optional; keeps context smaller)
 .DS_Store
 *.swp

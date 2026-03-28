@@ -7,6 +7,9 @@
 use hashbrown::HashMap;
 use serde::{Deserialize, Serialize};
 
+/// Loki stream label set (`stream` JSON object). `hashbrown` on the ingest hot path (monoio: one writer / core).
+pub type StreamLabels = HashMap<String, String>;
+
 /// Internal representation of a single log entry after parsing.
 ///
 /// Concept: **owned data vs borrowed data**
@@ -15,27 +18,40 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone)]
 pub struct LogRecord {
     pub ts_nanos: i64,
+    pub tenant: String,
+    pub job: String,
     pub line: String,
     pub labels: Vec<(String, String)>,
+}
+
+fn default_empty_tenant() -> &'static str {
+    ""
 }
 
 /// Loki Push API payload root.
 ///
 /// This matches the external JSON shape and is used only at the
 /// ingestion boundary.
+///
+/// Real Loki clients (Promtail, Grafana Agent, xk6-loki, etc.) send only
+/// `streams` in the body; the tenant is taken from `X-Scope-Orgid`. Serde must
+/// not require `tenant` in JSON — see `http::handle_push_request`, which fills
+/// it from that header after parse.
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct PushRequest {
+pub struct PushRequest<'a> {
+    #[serde(borrow, default = "default_empty_tenant")]
+    pub tenant: &'a str,
     pub streams: Vec<Stream>,
 }
 
 /// A single Loki stream (labels + values).
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Stream {
-    pub stream: HashMap<String, String>,
+    pub stream: StreamLabels,
     pub values: Vec<(String, String)>,
 }
 
-impl PushRequest {
+impl<'a> PushRequest<'a> {
     /// Convert the external Loki representation into a flat list of `LogRecord`s.
     ///
     /// Each `Stream` carries a label set and N `(timestamp, line)` pairs. We
@@ -45,9 +61,13 @@ impl PushRequest {
 
         // `self` is consumed here, so we can move strings out without cloning.
         for stream in self.streams {
-            // Convert HashMap<String,String> → Vec<(String,String)>.
-            // `into_iter()` yields owned (k, v) pairs — no allocation needed.
-            let labels: Vec<(String, String)> = stream.stream.into_iter().collect();
+            // Trim keys so buggy clients (e.g. xk6-loki JSON) cannot smuggle leading
+            // spaces; Loki label names must not contain surrounding whitespace.
+            let labels: Vec<(String, String)> = stream
+                .stream
+                .into_iter()
+                .map(|(k, v)| (k.trim().to_string(), v))
+                .collect();
 
             for (ts_str, line) in stream.values {
                 // Loki timestamps are nanosecond Unix epoch as a decimal string.
@@ -56,6 +76,8 @@ impl PushRequest {
 
                 records.push(LogRecord {
                     ts_nanos,
+                    tenant: self.tenant.to_string().clone(),
+                    job: labels.iter().find(|(k, _)| k == "job").map(|(_, v)| v.clone()).unwrap_or_default(),
                     line,                   // moved out of the tuple — no clone needed
                     labels: labels.clone(), // each record needs its own copy
                 });
@@ -76,7 +98,7 @@ mod tests {
 
     // Convenience: build a Stream with one label pair and any number of values.
     fn stream(label_k: &str, label_v: &str, values: Vec<(&str, &str)>) -> Stream {
-        let mut map = HashMap::new();
+        let mut map = StreamLabels::new();
         map.insert(label_k.to_string(), label_v.to_string());
         Stream {
             stream: map,
@@ -88,14 +110,26 @@ mod tests {
     }
 
     #[test]
+    fn push_request_deserializes_without_tenant_like_loki_clients() {
+        let json = r#"{"streams":[]}"#;
+        let req: PushRequest<'_> = serde_json::from_str(json).unwrap();
+        assert_eq!(req.tenant, "");
+        assert!(req.streams.is_empty());
+    }
+
+    #[test]
     fn empty_push_request_yields_no_records() {
-        let req = PushRequest { streams: vec![] };
+        let req = PushRequest {
+            tenant: "t1",
+            streams: vec![],
+        };
         assert!(req.into_log_records().is_empty());
     }
 
     #[test]
     fn stream_with_no_values_yields_no_records() {
         let req = PushRequest {
+            tenant: "t1",
             streams: vec![stream("job", "test", vec![])],
         };
         assert!(req.into_log_records().is_empty());
@@ -104,6 +138,7 @@ mod tests {
     #[test]
     fn single_stream_single_value_parses_correctly() {
         let req = PushRequest {
+            tenant: "t1",
             streams: vec![stream(
                 "job",
                 "test",
@@ -124,6 +159,7 @@ mod tests {
     #[test]
     fn single_stream_multiple_values_all_share_same_labels() {
         let req = PushRequest {
+            tenant: "t1",
             streams: vec![stream(
                 "app",
                 "api",
@@ -154,6 +190,7 @@ mod tests {
     #[test]
     fn multiple_streams_are_flattened_into_one_vec() {
         let req = PushRequest {
+            tenant: "t1",
             streams: vec![
                 stream("job", "frontend", vec![("1000000000000000000", "fe log")]),
                 stream("job", "backend", vec![("2000000000000000000", "be log")]),
@@ -180,6 +217,7 @@ mod tests {
     #[test]
     fn malformed_timestamp_falls_back_to_zero() {
         let req = PushRequest {
+            tenant: "t1",
             streams: vec![stream("job", "test", vec![("not-a-number", "some log")])],
         };
         let records = req.into_log_records();
@@ -192,8 +230,9 @@ mod tests {
     #[test]
     fn stream_with_no_labels_produces_records_with_empty_label_vec() {
         let req = PushRequest {
+            tenant: "t1",
             streams: vec![Stream {
-                stream: HashMap::new(),
+                stream: StreamLabels::new(),
                 values: vec![("1000000000000000000".to_string(), "bare log".to_string())],
             }],
         };
@@ -201,5 +240,25 @@ mod tests {
 
         assert_eq!(records.len(), 1);
         assert!(records[0].labels.is_empty());
+    }
+
+    #[test]
+    fn label_keys_are_trimmed() {
+        let mut map = StreamLabels::new();
+        map.insert(" job".to_string(), "my-job".to_string());
+        map.insert("env ".to_string(), "dev".to_string());
+        let req = PushRequest {
+            tenant: "t1",
+            streams: vec![Stream {
+                stream: map,
+                values: vec![("1700000000000000000".to_string(), "hello".to_string())],
+            }],
+        };
+        let records = req.into_log_records();
+
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].job, "my-job");
+        assert!(records[0].labels.contains(&("job".to_string(), "my-job".to_string())));
+        assert!(records[0].labels.contains(&("env".to_string(), "dev".to_string())));
     }
 }

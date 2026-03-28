@@ -11,7 +11,7 @@ monoio = { version = "0.2", features = ["macros", "signal-termination"] }
 monoio-http = "^0.3"
 http = "1"
 bytes = "1"
-hashbrown = { version = "^0.16" , features = ["serde"] }
+hashbrown = { version = "0.16", features = ["serde"] }
 
 # JSON parsing for Loki Push API payloads (to be used later).
 serde = { version = "1", features = ["derive"] }
@@ -25,3 +25,10 @@ thiserror = "1"
 log = "0.4.29"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter", "json"] }
+arrow = { version = "54", features = ["prettyprint"] }
+parquet = { version = "54", default-features = false, features = ["arrow", "zstd"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+# Layered config: TOML + env (HUGI__) + CLI.
+config = { version = "0.14", default-features = false, features = ["toml"] }
+clap = { version = "4", features = ["derive", "env", "std"] }
